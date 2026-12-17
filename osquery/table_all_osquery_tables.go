@@ -97,7 +97,11 @@ func listOsqueryTable(ctx context.Context, d *plugin.QueryData, _ *plugin.Hydrat
 		return nil, err
 	}
 
-	jsonData := conn.RetrieveJSONDataForTable(ctx, d)
+	jsonData, err := conn.RetrieveJSONDataForTable(ctx, d)
+	if err != nil {
+		plugin.Logger(ctx).Error("Osquery query failed", "err", err)
+		return nil, err
+	}
 	plugin.Logger(ctx).Info("RESPONSE LIST", jsonData)
 
 	var rows []map[string]interface{}
@@ -108,7 +112,7 @@ func listOsqueryTable(ctx context.Context, d *plugin.QueryData, _ *plugin.Hydrat
 	}
 
 	plugin.Logger(ctx).Info("ROWS", rows)
-	
+
 	for _, row := range rows {
 		plugin.Logger(ctx).Info("ROW", row)
 		d.StreamListItem(ctx, row)
@@ -124,7 +128,11 @@ func getOsqueryTable(ctx context.Context, d *plugin.QueryData, _ *plugin.Hydrate
 		return nil, err
 	}
 
-	jsonData := conn.RetrieveJSONDataForTable(ctx, d)
+	jsonData, err := conn.RetrieveJSONDataForTable(ctx, d)
+	if err != nil {
+		plugin.Logger(ctx).Error("Osquery query failed", "err", err)
+		return nil, err
+	}
 	plugin.Logger(ctx).Info("RESPONSE GET", jsonData)
 
 	var rows []map[string]interface{}
@@ -133,9 +141,9 @@ func getOsqueryTable(ctx context.Context, d *plugin.QueryData, _ *plugin.Hydrate
 		plugin.Logger(ctx).Error("Error parsing JSON data:", "err", err)
 		return nil, err
 	}
-    
+
 	if len(rows) == 0 {
-        return nil, nil
+		return nil, nil
 	}
 
 	row := rows[0]
@@ -144,15 +152,21 @@ func getOsqueryTable(ctx context.Context, d *plugin.QueryData, _ *plugin.Hydrate
 }
 
 func catchEmptyNumbers(ctx context.Context, d *transform.TransformData) (interface{}, error) {
-	ds := d.Value.(string)
-	dp := d.Param.(proto.ColumnType)
-
-	// passing an empty string to INT or DOUBLE will cause an error
-	if dp == proto.ColumnType_INT && ds == "" {
+	if d.Value == nil {
 		return nil, nil
 	}
 
-	if dp == proto.ColumnType_DOUBLE && ds == "" {
+	ds, ok := d.Value.(string)
+	if !ok {
+		return nil, fmt.Errorf("expected osquery string, got %T", d.Value)
+	}
+
+	dp, ok := d.Param.(proto.ColumnType)
+	if !ok {
+		return nil, fmt.Errorf("expected column type, got %T", d.Param)
+	}
+
+	if ds == "" && (dp == proto.ColumnType_INT || dp == proto.ColumnType_DOUBLE) {
 		return nil, nil
 	}
 

@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -33,11 +34,13 @@ type ClientConfig struct {
 }
 
 type Client struct {
-	config      *ClientConfig
-	osquery     *os.File
-	osqueryJson *os.File
-	extensionMx []*os.File
-	ctx         context.Context
+	config          *ClientConfig
+	osquery         *os.File
+	osqueryJson     *os.File
+	extensionMx     []*os.File
+	ctx             context.Context
+	queryMu         sync.Mutex
+	responseScanner *bufio.Scanner
 }
 
 func startCommand(ctx context.Context, command, description string) (*os.File, error) {
@@ -92,6 +95,8 @@ func NewClient(cfg *ClientConfig, ctx context.Context) (*Client, error) {
 }
 
 func (c *Client) SendQuery(ctx context.Context, sql string) (*Result, error) {
+	c.queryMu.Lock()
+	defer c.queryMu.Unlock()
 	// osquery can't handle "~~"
 	if strings.Contains(sql, "~~") {
 		sql = strings.Replace(sql, "~~", "like", -1)
@@ -110,10 +115,14 @@ func (c *Client) SendQuery(ctx context.Context, sql string) (*Result, error) {
 	}
 
 	var response string
-	scanner := bufio.NewScanner(c.osqueryJson)
-
-	buf := make([]byte, 0, maxBufferSize)
-	scanner.Buffer(buf, maxBufferSize)
+	if c.responseScanner == nil {
+		c.responseScanner = bufio.NewScanner(c.osqueryJson)
+		c.responseScanner.Buffer(
+			make([]byte, 0, maxBufferSize),
+			maxBufferSize,
+		)
+	}
+	scanner := c.responseScanner
 
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -125,18 +134,24 @@ func (c *Client) SendQuery(ctx context.Context, sql string) (*Result, error) {
 	}
 
 	if err := scanner.Err(); err != nil {
-		// log the error but don't immediately return if you have a valid response
-		fmt.Println("Scanner error:", err)
+		return nil, fmt.Errorf("reading osquery response: %w", err)
 	}
 
 	if response != "" {
-		return parseOsqueryResult(strings.NewReader(response)), nil
+		var result Result
+		if err := json.Unmarshal([]byte(response), &result); err != nil {
+			return nil, fmt.Errorf("decoding osquery response: %w", err)
+		}
+		if len(result.Data) == 0 {
+			return nil, fmt.Errorf("osquery response has no data field")
+		}
+		return &result, nil
 	}
 
 	return nil, fmt.Errorf("no valid response received")
 }
 
-func (c *Client) RetrieveJSONDataForTable(ctx context.Context, d *plugin.QueryData) string {
+func (c *Client) RetrieveJSONDataForTable(ctx context.Context, d *plugin.QueryData) (string, error) {
 	tablename := d.Table.Name
 	qualString := ""
 
@@ -152,14 +167,13 @@ func (c *Client) RetrieveJSONDataForTable(ctx context.Context, d *plugin.QueryDa
 	if qualString != "" {
 		query = fmt.Sprintf("SELECT * FROM %s WHERE %s", tablename, qualString)
 	}
-	result, err := c.SendQuery(ctx, query)
 
+	result, err := c.SendQuery(ctx, query)
 	if err != nil {
-		fmt.Println("Error:", err)
-		return ""
-	} else {
-		return string(result.Data)
+		return "", fmt.Errorf("querying table %s: %w", tablename, err)
 	}
+
+	return string(result.Data), nil
 }
 
 func (c *Client) RetrieveOsqueryTableNames(ctx context.Context) []string {
@@ -185,22 +199,16 @@ func (c *Client) RetrieveOsqueryTableNames(ctx context.Context) []string {
 }
 
 func (c *Client) RetrieveTableDefinition(ctx context.Context, tablename string) ([]map[string]interface{}, error) {
-	jsonData := ""
-
 	query := fmt.Sprintf("PRAGMA table_info(%s);", tablename)
-	result, err := c.SendQuery(ctx, query)
 
+	result, err := c.SendQuery(ctx, query)
 	if err != nil {
-		jsonData = "{\"data\":[{\"name\":\"error\"}]"
-	} else {
-		jsonData = string(result.Data)
+		return nil, fmt.Errorf("retrieving definition for table %s: %w", tablename, err)
 	}
 
 	var tableDef []map[string]interface{}
-	err = json.Unmarshal([]byte(jsonData), &tableDef)
-	if err != nil {
-		plugin.Logger(ctx).Error("Error unmarshalling:", "err", err)
-		return nil, err
+	if err := json.Unmarshal(result.Data, &tableDef); err != nil {
+		return nil, fmt.Errorf("decoding definition for table %s: %w", tablename, err)
 	}
 
 	return tableDef, nil
